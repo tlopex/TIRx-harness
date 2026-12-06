@@ -5202,6 +5202,21 @@ impl RaceCheckLaunchState {
                 }
                 TcgenFenceKind::AfterThreadSync => {
                     apply_transported_tcgen_fence(&mut state, operation)?;
+                    let RaceCheckState {
+                        lane_shadow,
+                        shadow,
+                        ..
+                    } = &mut *state;
+                    let lane_order = lane_shadow
+                        .race_lane_order(operation.id().global_warp_id())
+                        .map_err(EngineError::message)?;
+                    shadow
+                        .tcgen_after_thread_sync(
+                            operation.id().global_warp_id(),
+                            operation.active_mask(),
+                            Some(&lane_order),
+                        )
+                        .map_err(|error| EngineError::message(error.to_string()))?;
                 }
             },
             OperationEffect::AnalysisGap(gap) => {

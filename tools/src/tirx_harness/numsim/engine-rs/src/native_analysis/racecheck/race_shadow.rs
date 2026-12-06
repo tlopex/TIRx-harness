@@ -7309,6 +7309,15 @@ fn validate_clocked_witness_in_segments(
 pub struct RaceShadow {
     global_warp_base: usize,
     warp_clocks: Vec<RaceVectorClock>,
+    /// Each warp's clock at its last `tcgen05.fence::after_thread_sync` (PTX
+    /// ISA 9.7.16.6.4): the thread synchronizations a later asynchronous
+    /// TCGEN operation is ordered after. `None` before the first such fence.
+    tcgen_ordered_clocks: Vec<Option<RaceVectorClock>>,
+    /// Opt-in (`NUMSIM_STRICT_TCGEN_FENCE` set): order asynchronous TCGEN
+    /// operations after thread synchronization only through
+    /// `tcgen05.fence::after_thread_sync`, as the PTX ISA states. Off by
+    /// default: an mbarrier wait orders the TCGEN operations its thread issues.
+    strict_tcgen_fence: bool,
     active_async_actor_clocks: BTreeMap<AsyncTokenId, RaceVectorClock>,
     tcgen_async_indices: BTreeSet<usize>,
     tcgen_completed_epochs: BTreeMap<usize, u64>,
@@ -7358,6 +7367,8 @@ impl RaceShadow {
         Self {
             global_warp_base,
             warp_clocks: vec![zero; warp_count],
+            tcgen_ordered_clocks: vec![None; warp_count],
+            strict_tcgen_fence: std::env::var_os("NUMSIM_STRICT_TCGEN_FENCE").is_some(),
             active_async_actor_clocks: BTreeMap::new(),
             tcgen_async_indices: BTreeSet::new(),
             tcgen_completed_epochs: BTreeMap::new(),
@@ -8502,10 +8513,37 @@ impl RaceShadow {
             });
         }
         let local_warp_id = self.local_warp_id(warp_id)?;
-        let mut clock = self.warp_clocks[local_warp_id].clone();
-        if let Some(order) = lane_order {
-            clock = order.acquired_mask_clock(&clock, active_mask);
-        }
+        let mut clock = if self.strict_tcgen_fence {
+            // A thread synchronization orders a later asynchronous TCGEN
+            // operation only through `tcgen05.fence::after_thread_sync`: start
+            // from the clock at the warp's last such fence (lane acquisitions
+            // included there), keeping the warp's own program order and proxy
+            // state.
+            let current = &self.warp_clocks[local_warp_id];
+            let mut fenced = match &self.tcgen_ordered_clocks[local_warp_id] {
+                Some(fenced) => fenced.clone(),
+                None => RaceVectorClock::zero(
+                    self.warp_clocks.len(),
+                    Arc::clone(&self.async_clock_registry),
+                ),
+            };
+            let own = current
+                .components
+                .slot(local_warp_id)
+                .ok_or(RaceShadowError::InvalidWarp {
+                    warp_id: local_warp_id,
+                    warp_count: self.warp_clocks.len(),
+                })?;
+            fenced.components.write(local_warp_id, own);
+            fenced.proxy_metadata = current.proxy_metadata.clone();
+            fenced
+        } else {
+            let mut clock = self.warp_clocks[local_warp_id].clone();
+            if let Some(order) = lane_order {
+                clock = order.acquired_mask_clock(&clock, active_mask);
+            }
+            clock
+        };
         clock.clear_uncompleted_async_components(&self.tcgen_slots_by_chunk);
         if let Some(predecessor) = predecessor {
             clock.merge(predecessor)?;
@@ -9276,6 +9314,27 @@ impl RaceShadow {
         acquired.tick(local_warp_id)?;
         self.warp_clocks[local_warp_id] = acquired;
         self.note_memory_safe_point();
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// `tcgen05.fence::after_thread_sync`: later asynchronous TCGEN operations
+    /// of this warp are ordered after its thread synchronizations so far.
+    pub(crate) fn tcgen_after_thread_sync(
+        &mut self,
+        warp_id: usize,
+        active_mask: WarpMask,
+        lane_order: Option<&RaceLaneOrder<'_>>,
+    ) -> Result<(), RaceShadowError> {
+        if !self.strict_tcgen_fence {
+            return Ok(());
+        }
+        let local_warp_id = self.local_warp_id(warp_id)?;
+        let mut clock = self.warp_clocks[local_warp_id].clone();
+        if let Some(order) = lane_order {
+            clock = order.acquired_mask_clock(&clock, active_mask);
+        }
+        self.tcgen_ordered_clocks[local_warp_id] = Some(clock);
         self.bump_revision();
         Ok(())
     }

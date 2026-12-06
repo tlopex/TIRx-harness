@@ -88,3 +88,61 @@ def test_tma_tile_operations_use_their_host_encoded_tensor_maps(tmp_path):
         outputs=("output",),
     )
     np.testing.assert_array_equal(result.outputs["output"], source + 1)
+
+
+_TMEM_COLS = 4
+_ROWS = TileLayout(S[(128, _TMEM_COLS) : (1 @ Axis.tid_in_wg, 1)])
+
+
+@T.function
+def tmem_round_trip(
+    source: T.Tensor((128, _TMEM_COLS), "float32"),
+    output: T.Tensor((128, _TMEM_COLS), "float32"),
+):
+    T.device_entry(launch=T.cuda.LaunchConfig(grid=1, block=128))
+    tx = T.cuda.thread_idx("x")
+    warp = T.cuda.warp_id()
+    tmem_addr = T.alloc_shared([1], "uint32", layout="default")
+    if warp == 0:
+        T.ptx.tcgen05.alloc.cta_group__1.sync.aligned.shared__cta.b32(T.address_of(tmem_addr), T.uint32(32))
+    T.ptx.tcgen05.fence__before_thread_sync()
+    T.cuda.cta_sync()
+    T.ptx.tcgen05.fence__after_thread_sync()
+    tmem = T.cuda.decl_tmem(
+        tmem_addr[0],
+        ty_args=[T.Tensor((128, _TMEM_COLS), "float32", scope="tmem",
+                          layout=TileLayout(S[(128, _TMEM_COLS) : (1 @ Axis.TLane, 1 @ Axis.TCol)]))],
+    )
+    values = T.alloc_local(_TMEM_COLS, "float32", layout="default")
+    back = T.alloc_local(_TMEM_COLS, "float32", layout="default")
+    for c in T.unroll(_TMEM_COLS):
+        values[c] = source[tx, c]
+    rows = values.view(128, _TMEM_COLS, layout=_ROWS)
+    rows_back = back.view(128, _TMEM_COLS, layout=_ROWS)
+    T.cuda.tile.apply(T.ptx["tcgen05.st.sync.aligned.32x32b.x4.b32"], tmem.view(4, 32, _TMEM_COLS),
+                      rows.view(4, 32, _TMEM_COLS), scope="warpgroup")
+    T.ptx.tcgen05.wait__st.sync.aligned()
+    T.cuda.tile.apply(T.ptx["tcgen05.ld.sync.aligned.32x32b.x4.b32"], rows_back.view(4, 32, _TMEM_COLS),
+                      tmem.view(4, 32, _TMEM_COLS), scope="warpgroup")
+    T.ptx.tcgen05.wait__ld.sync.aligned()
+    for c in T.unroll(_TMEM_COLS):
+        output[tx, c] = back[c]
+    T.ptx.tcgen05.fence__before_thread_sync()
+    T.cuda.cta_sync()
+    if warp == 0:
+        T.ptx.tcgen05.fence__after_thread_sync()
+        T.ptx.tcgen05.relinquish_alloc_permit.cta_group__1.sync.aligned()
+        T.ptx.tcgen05.dealloc.cta_group__1.sync.aligned.b32(tmem_addr[0], T.uint32(32))
+
+
+def test_tmem_tensor_views_run_through_their_addresses(tmp_path):
+    """A TMEM tensor (T.cuda.decl_tmem) is used only through its address after
+    TileDispatch; NumSim runs it as the raw tcgen05 addresses it lowers to."""
+    source = np.random.default_rng(0).random((128, _TMEM_COLS), dtype=np.float32)
+    module = numsim.transpile(tmem_round_trip, cache_dir=tmp_path)
+    result = numsim.Engine().run(
+        module,
+        {"source": source, "output": np.zeros_like(source)},
+        outputs=("output",),
+    )
+    np.testing.assert_array_equal(result.outputs["output"], source)
